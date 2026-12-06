@@ -6,3 +6,13 @@ logzero
 websocket-client
 requests
 ntplib
+streamlit>=1.36
+streamlit-autorefresh>=1.0.1
+smartapi-python
+pyotp
+numpy>=1.26
+pandas>=2.1
+requests>=2.31
+google-genai>=1.0
+logzero
+websocket-client
