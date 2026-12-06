@@ -307,7 +307,6 @@ def build_option_chain(api, master, index_name, spot, step, wings):
         q[c] = pd.to_numeric(q[c], errors="coerce")
     q["option_type"] = np.where(q.symbol.str.endswith("CE"), "CE", "PE")
 
-    # Compute time-to-expiry in years and Black-Scholes IV / Delta / Theta
     exp_close = datetime.combine(expiry.date(), dtime(15, 30), tzinfo=IST)
     hrs_left = max(0.5, (exp_close - now_ist()).total_seconds() / 3600.0)
     t_years = hrs_left / (365.0 * 24.0)
@@ -450,4 +449,5 @@ def gemini_review(key, packet):
     schema = {
         "type": "OBJECT",
         "properties": {
-            "veto_decision": {"type": "STRIN
+            "veto_decision": {"type": "STRING", "enum": ["APPROVE", "VETO_WAIT"]},
+            "summary": {"type": "STR
