@@ -1,11 +1,3 @@
-streamlit
-pandas
-smartapi-python
-pyotp
-logzero
-websocket-client
-requests
-ntplib
 streamlit>=1.36
 streamlit-autorefresh>=1.0.1
 smartapi-python
