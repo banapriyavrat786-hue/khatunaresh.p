@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.db
+.env
+.streamlit/secrets.toml
+angel_scrip_master.json
+logs/
+.pytest_cache/
