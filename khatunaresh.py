@@ -1,531 +1,522 @@
+"""
+GRK / MKPV FULL-CHAIN LIVE BEAST v14.0 (Single-File, Fast, Zero-Lag, Paper-Only)
+- Live in-place updates via @st.fragment(run_every=...) (no full-page reload or frozen sidebar)
+- Only 2 paced Angel One API calls per live cycle (Spot+VIX + 1 batched NFO option chain)
+- Pure-Python Black-Scholes Greeks (no scipy dependency required)
+- Real Open Interest, PCR, OI Walls, & signed GEX proxy from live market depth
+- Built-in Gemini AI Risk Officer always visible (never blocked by st.stop())
+- Paper-only: zero real broker order calls (no placeOrder/modifyOrder/cancelOrder)
+"""
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import pyotp
+import requests
 import streamlit as st
-from dotenv import load_dotenv
 from SmartApi import SmartConnect
 
 try:
-    from streamlit_autorefresh import st_autorefresh
+    from google import genai
+    from google.genai import types as genai_types
+    GENAI_INSTALLED = True
 except Exception:
-    st_autorefresh = None
+    GENAI_INSTALLED = False
 
-from core.config import INDICES
-from core.data import AngelData, find_option_contracts, load_master, normalize_option_quotes
-from core.indicators import drop_forming_candle, enrich_candles
-from core.options import apply_greeks, option_metrics
-from core.paper import choose_contract, make_paper_trade, monitor_position
-from core.store import Store
-from core.strategy import build_signal
-
-load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
+MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
 
-st.set_page_config(page_title="GRK SNIPER V10", page_icon="🎯", layout="wide")
-st.markdown("""
-<style>
-[data-testid="stMetric"] { background: rgba(90, 100, 120, .07); border: 1px solid rgba(120, 130, 150, .2); padding: 10px 12px; border-radius: 10px; }
-.block-container { padding-top: 1.1rem; }
-</style>
-""", unsafe_allow_html=True)
+INDICES = {
+    "NIFTY": {
+        "display": "NIFTY 50",
+        "exch": "NSE",
+        "opt_exch": "NFO",
+        "symbol": "Nifty 50",
+        "token": "99926000",
+        "fallback_token": "26000",
+        "vix_token": "99926017",
+        "step": 50,
+        "default_lot": 75,
+    },
+    "BANKNIFTY": {
+        "display": "BANK NIFTY",
+        "exch": "NSE",
+        "opt_exch": "NFO",
+        "symbol": "Nifty Bank",
+        "token": "99926009",
+        "fallback_token": "26009",
+        "vix_token": "99926017",
+        "step": 100,
+        "default_lot": 30,
+    },
+}
 
-st.title("🎯 GRK SNIPER V10 | Quant + Options + Paper Desk")
-st.caption("Data → Quant → Risk → Paper execution. No live broker orders are present in this project.")
-st.warning("PAPER-ONLY BUILD: the application does not call Angel One placeOrder/modifyOrder/cancelOrder. All positions are virtual.")
+st.set_page_config(page_title="MKPV Live Beast v14", page_icon="⚡", layout="wide")
+st.markdown(
+    """
+    <style>
+    div[data-testid="stMetric"] {
+        background: rgba(90, 110, 140, 0.08);
+        border: 1px solid rgba(130, 150, 180, 0.22);
+        border-radius: 10px;
+        padding: 10px 12px;
+    }
+    .block-container { padding-top: 1.0rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
-def secret(name: str, default: str = "") -> str:
+# ============================================================
+# HELPERS & RATE-LIMIT GUARD
+# ============================================================
+def get_secret(name: str, default: str = "") -> str:
     try:
-        value = st.secrets.get(name, os.getenv(name, default))
-        return str(value or default).strip()
+        val = st.secrets.get(name, os.getenv(name, default))
+        return "".join(str(val or default).strip().split())
     except Exception:
-        return str(os.getenv(name, default) or default).strip()
+        return "".join(str(os.getenv(name, default) or default).strip().split())
 
 
-def connect_angel(client_id: str, api_key: str, totp_secret: str, pin: str):
-    if not all((client_id, api_key, totp_secret, pin)):
-        raise ValueError("Client ID, API Key, TOTP Secret aur MPIN chaaron required hain.")
-    broker = SmartConnect(api_key=api_key)
-    otp = pyotp.TOTP("".join(totp_secret.split()).upper()).now()
-    result = broker.generateSession(client_id, pin, otp)
-    if not result or not result.get("status"):
-        raise RuntimeError((result or {}).get("message", "Angel One login failed"))
-    return broker
-
-
-def cached_candles(data: AngelData, cfg, interval: str, days: int, ttl: int) -> pd.DataFrame:
-    cache = st.session_state.setdefault("candle_cache", {})
-    key = f"{cfg.key}:{interval}"
-    now = time.monotonic()
-    existing = cache.get(key)
-    if existing and now - existing["at"] < ttl:
-        return existing["frame"].copy()
-    raw = data.candles(cfg.exchange, cfg.token, interval, days)
-    enriched = enrich_candles(raw)
-    cache[key] = {"at": now, "frame": enriched.copy()}
-    return enriched
-
-
-def market_quote_row(data: AngelData, exchange_segment: str, token: str) -> dict | None:
-    raw = data.quotes(exchange_segment, [token])
-    if raw.empty:
-        return None
-    row = raw.iloc[0].to_dict()
-    ltp = _float(row.get("ltp"))
-    depth = row.get("depth")
-    bid = ask = np.nan
-    if isinstance(depth, dict):
-        try:
-            buy = depth.get("buy") or []
-            sell = depth.get("sell") or []
-            if buy:
-                bid = _float(buy[0].get("price"))
-            if sell:
-                ask = _float(sell[0].get("price"))
-        except Exception:
-            pass
-    return {"ltp": ltp, "bid": bid, "ask": ask}
-
-
-def _float(value, default=np.nan):
+def to_float(x, default: float = np.nan) -> float:
     try:
-        result = float(value)
-        return result if np.isfinite(result) else default
+        v = float(x)
+        return v if np.isfinite(v) else default
     except (TypeError, ValueError):
         return default
 
 
-def add_observed_oi_changes(store: Store, index_key: str, chain: pd.DataFrame) -> pd.DataFrame:
-    if chain is None or chain.empty:
-        return pd.DataFrame() if chain is None else chain
-    out = chain.copy()
-    tokens = out.token.astype(str).tolist()
-    prior = store.prior_option_snapshots(index_key, tokens, min_age_seconds=120)
-    oi_delta, vol_delta = [], []
-    for _, row in out.iterrows():
-        old = prior.get(str(row.token))
-        if old is None:
-            oi_delta.append(np.nan)
-            vol_delta.append(np.nan)
+def pace_api(min_gap: float = 1.1):
+    """Per-session request pacing to avoid Angel One exceeding-access-rate blocks."""
+    last = st.session_state.get("_last_api_ts", 0.0)
+    elapsed = time.monotonic() - last
+    if elapsed < min_gap:
+        time.sleep(min_gap - elapsed)
+    st.session_state["_last_api_ts"] = time.monotonic()
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def bs_price_vega_greeks(spot: float, strike: float, t_years: float, sigma: float, opt_type: str, r: float = 0.07):
+    sqrt_t = math.sqrt(t_years)
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t_years) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    pdf_d1 = norm_pdf(d1)
+    if opt_type == "CE":
+        price = spot * norm_cdf(d1) - strike * math.exp(-r * t_years) * norm_cdf(d2)
+        delta = norm_cdf(d1)
+        theta = (-(spot * pdf_d1 * sigma) / (2.0 * sqrt_t) - r * strike * math.exp(-r * t_years) * norm_cdf(d2)) / 365.0
+    else:
+        price = strike * math.exp(-r * t_years) * norm_cdf(-d2) - spot * norm_cdf(-d1)
+        delta = norm_cdf(d1) - 1.0
+        theta = (-(spot * pdf_d1 * sigma) / (2.0 * sqrt_t) + r * strike * math.exp(-r * t_years) * norm_cdf(-d2)) / 365.0
+    vega = spot * pdf_d1 * sqrt_t
+    gamma = pdf_d1 / (spot * sigma * sqrt_t)
+    return price, vega, delta, gamma, theta
+
+
+def solve_greeks(spot: float, strike: float, t_years: float, ltp: float, opt_type: str):
+    if spot <= 0 or strike <= 0 or t_years <= 1e-6 or not np.isfinite(ltp) or ltp <= 0.1:
+        return np.nan, np.nan, np.nan, np.nan
+    sigma = 0.18
+    for _ in range(20):
+        price, vega, _, _, _ = bs_price_vega_greeks(spot, strike, t_years, sigma, opt_type)
+        diff = ltp - price
+        if abs(diff) < 0.05 or vega < 1e-6:
+            break
+        sigma = max(0.02, min(3.0, sigma + diff / vega))
+    _, _, delta, gamma, theta = bs_price_vega_greeks(spot, strike, t_years, sigma, opt_type)
+    return round(delta, 2), round(sigma * 100.0, 2), round(gamma, 6), round(theta, 2)
+
+
+# ============================================================
+# CACHED INSTRUMENT MASTER (downloads once every 12 hours)
+# ============================================================
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_master_options(index_key: str) -> pd.DataFrame:
+    resp = requests.get(MASTER_URL, timeout=30)
+    resp.raise_for_status()
+    df = pd.DataFrame(resp.json())
+    sub = df[
+        (df["name"].astype(str).str.upper() == index_key)
+        & (df["exch_seg"].astype(str).str.upper() == "NFO")
+        & (df["instrumenttype"].astype(str).str.upper() == "OPTIDX")
+    ].copy()
+    sub["expiry_dt"] = pd.to_datetime(sub["expiry"], format="%d%b%Y", errors="coerce")
+    sub["strike_num"] = pd.to_numeric(sub["strike"], errors="coerce") / 100.0
+    sub["lot_num"] = pd.to_numeric(sub.get("lotsize", 0), errors="coerce")
+    return sub.dropna(subset=["expiry_dt", "strike_num"])
+
+
+def select_chain_contracts(opt_df: pd.DataFrame, spot: float, step: int, wings: int):
+    today = pd.Timestamp(datetime.now(IST).date())
+    fut = opt_df[opt_df["expiry_dt"] >= today]
+    if fut.empty:
+        return pd.DataFrame(), None, int(round(spot / step) * step)
+    expiry = fut["expiry_dt"].min()
+    cur = fut[fut["expiry_dt"] == expiry].copy()
+    atm = int(round(spot / step) * step)
+    wanted = {float(atm + i * step) for i in range(-wings, wings + 1)}
+    cur = cur[cur["strike_num"].isin(wanted) & cur["symbol"].astype(str).str.endswith(("CE", "PE"))].copy()
+    return cur, expiry, atm
+
+
+# ============================================================
+# ANGEL ONE LOGIN & 2-CALL FAST SNAPSHOT
+# ============================================================
+def login_angel(client_id: str, api_key: str, totp_secret: str, mpin: str):
+    clean_totp = "".join(str(totp_secret).split()).upper()
+    otp = pyotp.TOTP(clean_totp).now()
+    api = SmartConnect(api_key=api_key)
+    res = api.generateSession(client_id, mpin, otp)
+    if not res or not res.get("status"):
+        raise RuntimeError((res or {}).get("message", "Angel One login failed"))
+    return api
+
+
+def _extract_depth(row: dict):
+    bid = ask = np.nan
+    depth = row.get("depth")
+    if isinstance(depth, dict):
+        buy = depth.get("buy") or []
+        sell = depth.get("sell") or []
+        if buy:
+            bid = to_float(buy[0].get("price"))
+        if sell:
+            ask = to_float(sell[0].get("price"))
+    return bid, ask
+
+
+def fetch_live_snapshot(api: SmartConnect, cfg: dict, index_key: str, wings: int, min_gap: float):
+    """Only 2 paced SmartAPI calls per cycle: (1) Spot+VIX, (2) Batched ATM option chain."""
+    opt_df = load_master_options(index_key)
+
+    # Call 1: Spot + India VIX in a single marketData batch
+    pace_api(min_gap)
+    spot = np.nan
+    vix = np.nan
+    res_idx = api.getMarketData("FULL", {"NSE": [cfg["token"], cfg["vix_token"]]})
+    if not isinstance(res_idx, dict) or not res_idx.get("status"):
+        msg = str((res_idx or {}).get("message", "Empty NSE quote response"))
+        if "rate" in msg.lower() or "denied" in msg.lower():
+            raise RuntimeError("RATE_LIMIT: " + msg)
+        pace_api(min_gap)
+        fb = api.ltpData("NSE", cfg["symbol"], cfg["fallback_token"])
+        if isinstance(fb, dict) and fb.get("status"):
+            spot = to_float(fb["data"].get("ltp"))
+    else:
+        for row in (res_idx.get("data") or {}).get("fetched", []):
+            tok = str(row.get("symbolToken", row.get("token", "")))
+            if tok == cfg["token"]:
+                spot = to_float(row.get("ltp"))
+            elif tok == cfg["vix_token"]:
+                vix = to_float(row.get("ltp"))
+
+    if not np.isfinite(spot) or spot <= 0:
+        raise RuntimeError("Invalid spot price received from Angel One.")
+
+    contracts, expiry, atm = select_chain_contracts(opt_df, spot, cfg["step"], wings)
+    if contracts.empty:
+        raise RuntimeError("No option contracts matched around ATM.")
+
+    lot_vals = contracts["lot_num"].dropna()
+    lot_size = int(lot_vals.iloc[0]) if not lot_vals.empty and lot_vals.iloc[0] > 0 else cfg["default_lot"]
+
+    tokens = contracts["token"].astype(str).tolist()
+    fetched = []
+    # Up to wings=12 -> 25 strikes * 2 = 50 contracts -> fits in 1 single batch call
+    for start in range(0, len(tokens), 50):
+        pace_api(min_gap)
+        q_res = api.getMarketData("FULL", {cfg["opt_exch"]: tokens[start : start + 50]})
+        if not isinstance(q_res, dict) or not q_res.get("status"):
+            msg = str((q_res or {}).get("message", "Empty NFO quote response"))
+            raise RuntimeError(("RATE_LIMIT: " if "rate" in msg.lower() else "") + msg)
+        fetched.extend((q_res.get("data") or {}).get("fetched", []))
+
+    if not fetched:
+        raise RuntimeError("Angel One returned zero option quotes (check market hours).")
+
+    meta = contracts.set_index(contracts["token"].astype(str))
+    exp_close = datetime.combine(expiry.date(), dtime(15, 30), tzinfo=IST)
+    hrs_left = max(0.5, (exp_close - datetime.now(IST)).total_seconds() / 3600.0)
+    t_years = hrs_left / (365.0 * 24.0)
+
+    by_strike: dict[int, dict] = {}
+    quote_lookup: dict[str, dict] = {}
+    total_ce_oi = 0.0
+    total_pe_oi = 0.0
+    total_gex_m = 0.0
+
+    for row in fetched:
+        tok = str(row.get("symbolToken", row.get("token", "")))
+        if tok not in meta.index:
+            continue
+        m = meta.loc[tok]
+        if isinstance(m, pd.DataFrame):
+            m = m.iloc[0]
+        sym = str(m["symbol"])
+        strike = int(round(float(m["strike_num"])))
+        otype = "CE" if sym.endswith("CE") else "PE"
+        ltp = to_float(row.get("ltp"), np.nan)
+        oi = to_float(row.get("opnInterest", row.get("openInterest", 0.0)), 0.0)
+        bid, ask = _extract_depth(row)
+
+        delta, iv_pct, gamma, theta = solve_greeks(spot, strike, t_years, ltp, otype)
+        # Signed GEX proxy (model estimate using real OI + contract lot size + gamma)
+        strike_gex = (gamma if np.isfinite(gamma) else 0.0) * oi * lot_size * (spot * spot) * 0.01 / 1e7
+        if otype == "PE":
+            strike_gex = -strike_gex
+            total_pe_oi += oi
         else:
-            oi_delta.append(_float(row.get("openInterest")) - _float(old.get("oi")))
-            vol_delta.append(_float(row.get("volume")) - _float(old.get("volume")))
-    out["oi_change_since_observation"] = oi_delta
-    out["volume_change_since_observation"] = vol_delta
-    store.save_option_snapshots(index_key, out)
-    return out
+            total_ce_oi += oi
+        total_gex_m += strike_gex
+
+        quote_lookup[tok] = {
+            "symbol": sym, "ltp": ltp, "bid": bid, "ask": ask,
+            "oi": oi, "otype": otype, "strike": strike, "theta": theta,
+        }
+
+        rec = by_strike.setdefault(strike, {"Strike": strike})
+        if otype == "CE":
+            rec.update({
+                "CE Sym": sym, "CE LTP": ltp, "CE OI": int(oi),
+                "CE IV%": iv_pct, "CE Δ": delta, "CE GEX": strike_gex,
+            })
+        else:
+            rec.update({
+                "PE Sym": sym, "PE LTP": ltp, "PE OI": int(oi),
+                "PE IV%": iv_pct, "PE Δ": delta, "PE GEX": strike_gex,
+            })
+
+    rows = []
+    for k in sorted(by_strike.keys()):
+        r = by_strike[k]
+        net_gex = to_float(r.get("CE GEX"), 0.0) + to_float(r.get("PE GEX"), 0.0)
+        rows.append({
+            "Strike": k,
+            "CE OI": r.get("CE OI", 0),
+            "CE IV%": r.get("CE IV%", np.nan),
+            "CE Δ": r.get("CE Δ", np.nan),
+            "CE LTP": r.get("CE LTP", np.nan),
+            "Net GEX": round(net_gex, 2),
+            "PE LTP": r.get("PE LTP", np.nan),
+            "PE Δ": r.get("PE Δ", np.nan),
+            "PE IV%": r.get("PE IV%", np.nan),
+            "PE OI": r.get("PE OI", 0),
+        })
+
+    chain_df = pd.DataFrame(rows)
+    pcr = (total_pe_oi / total_ce_oi) if total_ce_oi > 0 else np.nan
+    call_wall = int(chain_df.loc[chain_df["CE OI"].idxmax(), "Strike"]) if not chain_df.empty and chain_df["CE OI"].max() > 0 else None
+    put_wall = int(chain_df.loc[chain_df["PE OI"].idxmax(), "Strike"]) if not chain_df.empty and chain_df["PE OI"].max() > 0 else None
+
+    atm_row = chain_df[chain_df["Strike"] == atm]
+    atm_straddle = np.nan
+    atm_iv = np.nan
+    if not atm_row.empty:
+        ce_l = to_float(atm_row["CE LTP"].iloc[0])
+        pe_l = to_float(atm_row["PE LTP"].iloc[0])
+        if np.isfinite(ce_l) and np.isfinite(pe_l):
+            atm_straddle = round(ce_l + pe_l, 2)
+        iv_vals = [v for v in (to_float(atm_row["CE IV%"].iloc[0]), to_float(atm_row["PE IV%"].iloc[0])) if np.isfinite(v)]
+        if iv_vals:
+            atm_iv = round(float(np.mean(iv_vals)), 2)
+
+    # Rolling in-memory spot trend (zero extra candle API calls)
+    hist = st.session_state.setdefault("spot_history", {})
+    buf = hist.setdefault(index_key, [])
+    now_str = datetime.now(IST).strftime("%H:%M:%S")
+    buf.append({"time": now_str, "spot": spot, "gex": round(total_gex_m, 2)})
+    if len(buf) > 120:
+        del buf[:-120]
+
+    momentum = "FLAT"
+    if len(buf) >= 5:
+        diff = buf[-1]["spot"] - buf[-5]["spot"]
+        if diff >= (cfg["step"] * 0.25):
+            momentum = "UP"
+        elif diff <= -(cfg["step"] * 0.25):
+            momentum = "DOWN"
+
+    # Rule-based score (PCR + GEX proxy + live tick momentum)
+    score = 50
+    reasons = []
+    if np.isfinite(pcr):
+        if pcr >= 1.15:
+            score += 18
+            reasons.append(f"PCR Bullish ({pcr:.2f})")
+        elif pcr <= 0.85:
+            score -= 18
+            reasons.append(f"PCR Bearish ({pcr:.2f})")
+    if total_gex_m > 0:
+        score += 12
+        reasons.append(f"Net GEX +ve ({total_gex_m:+.1f})")
+    elif total_gex_m < 0:
+        score -= 12
+        reasons.append(f"Net GEX -ve ({total_gex_m:+.1f})")
+    if momentum == "UP":
+        score += 10
+        reasons.append("Spot Momentum UP")
+    elif momentum == "DOWN":
+        score -= 10
+        reasons.append("Spot Momentum DOWN")
+    score = max(0, min(100, score))
+
+    if score >= 70:
+        verdict = "BUY CALL (CE)"
+    elif score <= 30:
+        verdict = "BUY PUT (PE)"
+    else:
+        verdict = "WAIT / NEUTRAL"
+
+    return {
+        "ts": now_str,
+        "index": index_key,
+        "spot": spot,
+        "vix": vix,
+        "atm": atm,
+        "expiry": expiry.strftime("%d%b%Y").upper(),
+        "lot_size": lot_size,
+        "pcr": pcr,
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "total_gex": round(total_gex_m, 2),
+        "atm_straddle": atm_straddle,
+        "atm_iv": atm_iv,
+        "momentum": momentum,
+        "score": score,
+        "verdict": verdict,
+        "reasons": reasons,
+        "chain": chain_df,
+        "quotes": quote_lookup,
+        "api_calls_this_tick": 1 + math.ceil(len(tokens) / 50),
+    }
 
 
-def run_gemini_review(packet: dict) -> dict:
-    """AI is a second-opinion risk veto only; it cannot open or direct trades."""
-    api_key = secret("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
-    try:
-        from google import genai
-    except Exception as exc:
-        raise RuntimeError("google-genai package is not installed. Add it from requirements.txt.") from exc
-    model = secret("GEMINI_MODEL", "gemini-2.5-flash")
-    client = genai.Client(api_key=api_key)
+# ============================================================
+# GEMINI AI REVIEWER (Always Visible & Exact Diagnostics)
+# ============================================================
+def run_gemini_ai(snap: dict) -> dict:
+    if not GENAI_INSTALLED:
+        raise RuntimeError("google-genai package missing in requirements.txt.")
+    key = get_secret("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY not found in Streamlit Cloud Secrets.")
+    model_name = get_secret("GEMINI_MODEL", "gemini-2.5-flash")
+    client = genai.Client(api_key=key)
+
+    compact_packet = {
+        "time_ist": snap["ts"],
+        "index": snap["index"],
+        "spot": snap["spot"],
+        "vix": None if not np.isfinite(snap["vix"]) else snap["vix"],
+        "atm": snap["atm"],
+        "expiry": snap["expiry"],
+        "pcr": None if not np.isfinite(snap["pcr"]) else round(snap["pcr"], 2),
+        "call_wall": snap["call_wall"],
+        "put_wall": snap["put_wall"],
+        "net_gex_proxy": snap["total_gex"],
+        "atm_straddle": None if not np.isfinite(snap["atm_straddle"]) else snap["atm_straddle"],
+        "atm_iv_pct": None if not np.isfinite(snap["atm_iv"]) else snap["atm_iv"],
+        "tick_momentum": snap["momentum"],
+        "quant_score": snap["score"],
+        "quant_verdict": snap["verdict"],
+    }
     prompt = (
-        "You are a cautious risk reviewer, not a signal generator. Review this market snapshot. "
-        "Return concise JSON only with keys veto (true/false), summary, risks. "
-        "Veto if data is contradictory, volatility is extreme, or evidence is insufficient. "
-        "Never recommend a trade direction. Snapshot: " + json.dumps(packet, default=str)
+        "Tum Indian index options trader ke risk officer ho. "
+        "Is live snapshot ko dekh kar short, crisp Hinglish mein JSON do "
+        "with keys: action (APPROVE_CE / APPROVE_PE / WAIT), confidence (0-100), "
+        "summary (max 2 lines), risk (1 line). Missing data guess mat karo. "
+        f"Snapshot: {json.dumps(compact_packet)}"
     )
-    response = client.models.generate_content(model=model, contents=prompt)
-    raw = str(getattr(response, "text", "") or "").strip()
-    start, end = raw.find("{"), raw.rfind("}")
-    if start < 0 or end <= start:
-        raise RuntimeError(f"AI response was not valid JSON: {raw[:300]}")
-    result = json.loads(raw[start:end + 1])
-    return {"veto": bool(result.get("veto", True)), "summary": str(result.get("summary", "No summary")),
-            "risks": result.get("risks", [])}
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=genai_types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    raw = str(getattr(resp, "text", "") or "").strip()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw, flags=re.S)
+        if not m:
+            raise RuntimeError(f"Non-JSON AI response: {raw[:200]}")
+        data = json.loads(m.group(0))
+    return {
+        "action": str(data.get("action", "WAIT")),
+        "confidence": data.get("confidence", "—"),
+        "summary": str(data.get("summary", "No summary")),
+        "risk": str(data.get("risk", "")),
+        "at": datetime.now(IST).strftime("%H:%M:%S"),
+        "model": model_name,
+    }
 
 
-# Optional simple app gate. For a multi-user commercial app, replace this with proper user auth/RBAC.
-app_password = secret("GRK_APP_PASSWORD")
-if app_password and not st.session_state.get("app_authenticated", False):
-    st.subheader("App access")
-    entered = st.text_input("GRK app password", type="password")
-    if st.button("Unlock", type="primary"):
-        if entered == app_password:
-            st.session_state.app_authenticated = True
-            st.rerun()
-        else:
-            st.error("Incorrect password.")
-    st.stop()
-
-for key, default in {
-    "angel_api": None, "angel_data": None, "connected": False,
-    "greek_cache": {}, "last_gemini_review": None,
+# ============================================================
+# SESSION STATE INIT
+# ============================================================
+for k, v in {
+    "api": None,
+    "connected": False,
+    "last_snap": None,
+    "last_error": "",
+    "ai_result": None,
+    "ai_error": "",
+    "ai_last_run": 0.0,
+    "paper_pos": None,
+    "paper_log": [],
 }.items():
-    if key not in st.session_state:
-        st.session_state[key] = default
+    if k not in st.session_state:
+        st.session_state[k] = v
 
-try:
-    store = Store(url=secret("DATABASE_URL") or None)
-except Exception as exc:
-    st.error(f"Database initialization failed: {exc}")
-    st.info("Local SQLite is used when DATABASE_URL is blank. For persistent cloud history, configure a managed PostgreSQL DATABASE_URL.")
-    st.stop()
+# ============================================================
+# HEADER & SIDEBAR
+# ============================================================
+st.markdown(
+    "<h2 style='margin-bottom:0'>⚡ MKPV LIVE BEAST v14 "
+    "<span style='font-size:0.65em;color:#888'>| Zero-Lag Full Chain + AI</span></h2>",
+    unsafe_allow_html=True,
+)
+st.caption("Paper-Only Mode (No real broker orders) • 2-Call Batched Angel One Feed • Pure-Python Greeks • Built-in Gemini AI")
 
 with st.sidebar:
-    st.header("1. Angel One connection")
-    client_id = st.text_input("Client ID", value=secret("ANGEL_CLIENT_ID"))
-    api_key = st.text_input("API Key", value=secret("ANGEL_API_KEY"), type="password")
-    totp_secret = st.text_input("TOTP Secret", value=secret("ANGEL_TOTP_SECRET"), type="password")
-    mpin = st.text_input("MPIN", type="password")
-    c1, c2 = st.columns(2)
-    if c1.button("Connect", type="primary", use_container_width=True):
-        try:
-            api = connect_angel(client_id, api_key, totp_secret, mpin)
-            st.session_state.angel_api = api
-            st.session_state.angel_data = AngelData(api, min_interval=0.35, retries=2)
-            st.session_state.connected = True
-            st.session_state.candle_cache = {}
-            st.success("Angel One connected for market data.")
-        except Exception as exc:
-            st.session_state.connected = False
-            st.error(f"Login failed: {exc}")
-    if c2.button("Disconnect", use_container_width=True):
-        st.session_state.angel_api = None
-        st.session_state.angel_data = None
-        st.session_state.connected = False
-        st.rerun()
+    st.header("1️⃣ Angel One Login")
+    cid = st.text_input("Client ID", value=get_secret("ANGEL_CLIENT_ID"))
+    apikey = st.text_input("API Key", value=get_secret("ANGEL_API_KEY"), type="password")
+    totp = st.text_input("TOTP Secret", value=get_secret("ANGEL_TOTP_SECRET"), type="password")
+    mpin = st.text_input("MPIN", value=get_secret("ANGEL_MPIN"), type="password", placeholder="4-digit PIN")
 
-    st.divider()
-    st.header("2. Market & data")
-    index_key = st.selectbox("Index", list(INDICES.keys()), format_func=lambda x: INDICES[x].display)
-    full_expiry = st.toggle("Full selected-expiry chain", value=True,
-                            help="All currently listed strikes in the nearest expiry. API quotes are requested in batches of 50.")
-    wings = st.slider("Strikes either side of ATM (when full chain off)", 3, 25, 10, disabled=full_expiry)
-    refresh_sec = st.slider("Auto refresh seconds", 15, 120, 30)
-    auto_refresh = st.toggle("Auto refresh dashboard", value=False)
-
-    st.divider()
-    st.header("3. Paper risk controls")
-    virtual_capital = st.number_input("Virtual capital (₹)", min_value=10000, max_value=100000000, value=500000, step=25000)
-    risk_pct = st.slider("Risk budget per trade (%)", 0.1, 2.0, 0.5, 0.1)
-    daily_loss_pct = st.slider("Daily max loss stop (%)", 0.5, 5.0, 2.0, 0.5)
-    stop_pct = st.slider("Initial option SL (%)", 10, 50, 25, 1)
-    target_pct = st.slider("Option target (%)", 15, 100, 40, 5)
-    trail_activation = st.slider("Trailing activates after profit (%)", 5, 50, 20, 1)
-    trail_gap = st.slider("Trailing gap from high (%)", 5, 25, 12, 1)
-    max_lots = st.number_input("Maximum lots per trade", 1, 20, 1)
-    fee_per_order = st.number_input("Estimated charges per side (₹)", 0.0, 250.0, 20.0, 5.0)
-    max_spread = st.slider("Maximum allowed spread (%)", 0.5, 15.0, 4.0, 0.5)
-    min_score = st.slider("Minimum quant score", 55, 95, 75)
-    auto_entry = st.toggle("Auto PAPER entry (strict filters)", value=False)
-    st.caption("Auto-entry is OFF by default. No broker order can be placed by this build.")
-
-if not st.session_state.connected or st.session_state.angel_data is None:
-    st.info("Sidebar mein Angel One API credentials + MPIN daalkar Connect karein. Keys ko public GitHub repository mein kabhi upload na karein.")
-    st.stop()
-
-cfg = INDICES[index_key]
-data: AngelData = st.session_state.angel_data
-
-if auto_refresh and st_autorefresh is not None:
-    st_autorefresh(interval=refresh_sec * 1000, key="grk_refresh")
-
-refresh_now = st.button("🔄 Refresh market snapshot", type="primary")
-if refresh_now:
-    st.session_state.candle_cache = {}
-    st.session_state.greek_cache = {}
-
-try:
-    with st.spinner("Angel One se market data safely fetch ho raha hai..."):
-        spot = data.ltp(cfg.exchange, cfg.symbol, cfg.token)
-        vix = data.try_ltp("NSE", cfg.vix_symbol, cfg.vix_token)
-        # Candles are cached at interval-appropriate TTLs to avoid repeated API calls.
-        candle_days = {"ONE_MINUTE": 3, "FIVE_MINUTE": 8, "FIFTEEN_MINUTE": 20}
-        candle_ttls = {"ONE_MINUTE": 35, "FIVE_MINUTE": 45, "FIFTEEN_MINUTE": 90}
-        candles = {
-            interval: cached_candles(data, cfg, interval, candle_days[interval], candle_ttls[interval])
-            for interval in ("ONE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE")
-        }
-        master = load_master(force=refresh_now)
-        contracts, expiry, atm = find_option_contracts(
-            master, cfg.key, cfg.option_exchange, spot, cfg.strike_step,
-            full_expiry=full_expiry, wings=wings,
-        )
-        tokens = contracts.token.astype(str).tolist()
-        # A bounded request count protects the account from accidental huge master files.
-        if len(tokens) > 600:
-            raise RuntimeError(f"Selected expiry has {len(tokens)} option tokens. Refusing >600 tokens in one refresh; turn off full chain and narrow wings.")
-        raw_quotes = data.quotes(cfg.option_exchange, tokens)
-        chain = normalize_option_quotes(contracts, raw_quotes)
-        if chain.empty or not pd.to_numeric(chain["ltp"], errors="coerce").notna().any():
-            raise RuntimeError("Angel One returned no valid option LTP quotes for the selected expiry. No trade is permitted.")
-
-        # The official Greeks endpoint is NSE-only. Cache it for five minutes; SENSEX uses labelled model estimates.
-        greeks = pd.DataFrame()
-        if cfg.option_exchange == "NFO":
-            cache = st.session_state.greek_cache.get(f"{index_key}:{expiry}")
-            if cache and time.monotonic() - cache["at"] < 300:
-                greeks = cache["frame"]
-            else:
-                try:
-                    greeks = data.option_greeks(cfg.underlying_name, expiry)
-                    st.session_state.greek_cache[f"{index_key}:{expiry}"] = {"at": time.monotonic(), "frame": greeks}
-                except Exception as exc:
-                    st.caption(f"Angel One Greeks endpoint unavailable on this refresh: {exc}. Using labelled model estimates where possible.")
-        chain = apply_greeks(chain, spot, expiry, greeks)
-        chain = add_observed_oi_changes(store, index_key, chain)
-        metrics = option_metrics(chain, spot)
-
-        # Fetch a front-month future only as an optional context datapoint.
-        futures = master[
-            (master.exch_seg.astype(str).str.upper() == cfg.option_exchange) &
-            (master.name.astype(str).str.upper() == cfg.key) &
-            (master.instrumenttype.astype(str).str.upper() == "FUTIDX")
-        ].copy()
-        future_ltp = None
-        if not futures.empty:
-            futures["expiry_dt"] = pd.to_datetime(futures.expiry, format="%d%b%Y", errors="coerce")
-            valid = futures[futures.expiry_dt >= pd.Timestamp.now().normalize()].sort_values("expiry_dt")
-            if not valid.empty:
-                front = valid.iloc[0]
-                future_ltp = data.try_ltp(cfg.option_exchange, str(front.symbol), str(front.token))
-
-except Exception as exc:
-    st.error(f"Market data update failed: {exc}")
-    st.warning("Incomplete/stale market data = NO TRADE. Check API session, index token, market hours, contract master and Angel One permissions.")
-    st.stop()
-
-# Completed candle frames for decision only; raw/enriched data remains visible in the UI.
-completed = {
-    "ONE_MINUTE": drop_forming_candle(candles["ONE_MINUTE"], 1),
-    "FIVE_MINUTE": drop_forming_candle(candles["FIVE_MINUTE"], 5),
-    "FIFTEEN_MINUTE": drop_forming_candle(candles["FIFTEEN_MINUTE"], 15),
-}
-signal = build_signal(completed, metrics, spot, vix, min_score=min_score)
-
-# Data freshness veto: never create new paper positions from a stale candle feed.
-data_age = None
-if not candles["FIVE_MINUTE"].empty:
-    latest = pd.to_datetime(candles["FIVE_MINUTE"].iloc[-1]["time"], errors="coerce")
-    if pd.notna(latest):
-        now_ts = pd.Timestamp.now(tz=IST)
-        latest = latest.tz_localize(IST) if latest.tzinfo is None else latest.tz_convert(IST)
-        data_age = max(0.0, (now_ts - (latest + pd.Timedelta(minutes=5))).total_seconds())
-if data_age is None or data_age > 900:
-    signal["decision"] = "WAIT"
-    signal["warnings"].append("5m candle data is stale (>15 minutes) or timestamp missing; entry blocked.")
-
-# Monitor existing paper position using a conservative bid-side mark if depth exists.
-open_trade = store.get_open_trade(index_key)
-monitor_status = "No open position"
-if open_trade:
-    try:
-        quote = market_quote_row(data, open_trade["exchange_segment"], open_trade["token"])
-        monitor_status = monitor_position(store, open_trade, quote, trail_activation, trail_gap, fee_per_order)
-        open_trade = store.get_open_trade(index_key)
-    except Exception as exc:
-        monitor_status = f"Monitor error: {exc}"
-
-# Daily loss guard and optional AI risk veto.
-daily_pnl = store.daily_realized_pnl(index_key)
-daily_loss_limit = float(virtual_capital) * float(daily_loss_pct) / 100.0
-risk_locked = daily_pnl <= -daily_loss_limit
-if risk_locked:
-    signal["decision"] = "WAIT"
-    signal["warnings"].append(f"Daily loss limit reached: ₹{daily_pnl:,.0f}; new entries locked.")
-
-# If selected, Gemini is allowed to veto only. It cannot choose CE/PE or place trades.
-with st.expander("Optional AI risk officer (second opinion only)"):
-    if st.button("Run Gemini risk review"):
-        packet = {
-            "index": index_key, "spot": spot, "vix": vix, "signal": signal,
-            "option_metrics": {k: v for k, v in metrics.items() if k != "strike_table"},
-            "warnings": signal["warnings"], "timestamp_ist": datetime.now(IST).isoformat(),
-        }
-        try:
-            review = run_gemini_review(packet)
-            st.session_state.last_gemini_review = {**review, "at": datetime.now(IST).isoformat()}
-        except Exception as exc:
-            st.error(f"Gemini review failed: {exc}")
-    review = st.session_state.last_gemini_review
-    if review:
-        st.write(f"**AI review ({review['at']}):** {review['summary']}")
-        if review.get("risks"):
-            st.write("Risks:", review["risks"])
-        if review.get("veto"):
-            st.warning("Gemini has vetoed this snapshot. New paper entries are blocked until a fresh review clears risk.")
-
-review = st.session_state.last_gemini_review
-review_fresh = False
-if review:
-    try:
-        review_fresh = (datetime.now(IST) - datetime.fromisoformat(review["at"])).total_seconds() <= 180
-    except Exception:
-        review_fresh = False
-if review_fresh and review.get("veto"):
-    signal["decision"] = "WAIT"
-    signal["warnings"].append("Gemini risk veto active (review age ≤3 minutes).")
-
-# Decision summary
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric(f"{cfg.display} Spot", f"{spot:,.2f}")
-c2.metric("ATM strike", f"{atm:,.0f}")
-c3.metric("India VIX", "—" if vix is None else f"{vix:.2f}")
-c4.metric("Quant score", f"{signal['score']}/100")
-c5.metric("Decision", signal["decision"])
-
-c6, c7, c8, c9 = st.columns(4)
-c6.metric("OI PCR", "N/A" if not np.isfinite(metrics["pcr_oi"]) else f"{metrics['pcr_oi']:.2f}")
-c7.metric("Volume PCR", "N/A" if not np.isfinite(metrics["pcr_volume"]) else f"{metrics['pcr_volume']:.2f}")
-c8.metric("Call wall", "—" if metrics["call_wall"] is None else f"{metrics['call_wall']:,.0f}")
-c9.metric("Put wall", "—" if metrics["put_wall"] is None else f"{metrics['put_wall']:,.0f}")
-c10, c11, c12 = st.columns(3)
-c10.metric("Observed Call OI Δ", "—" if not np.isfinite(metrics["call_oi_change"]) else f"{metrics['call_oi_change']:+,.0f}")
-c11.metric("Observed Put OI Δ", "—" if not np.isfinite(metrics["put_oi_change"]) else f"{metrics['put_oi_change']:+,.0f}")
-c12.metric("ATM Straddle", "—" if not np.isfinite(metrics["straddle_premium"]) else f"₹{metrics['straddle_premium']:.2f}")
-st.caption(f"Nearest expiry: {expiry} | Front future: {'—' if future_ltp is None else f'{future_ltp:,.2f}'} | 5m data age: {'N/A' if data_age is None else f'{data_age:.0f}s'} | Time: {datetime.now(IST).strftime('%d-%b-%Y %H:%M:%S IST')}")
-
-if signal["reasons"]:
-    st.success("Quant evidence: " + " · ".join(signal["reasons"]))
-if signal["warnings"]:
-    st.warning("Risk / data warnings: " + " · ".join(signal["warnings"]))
-
-# Paper entry gates
-contract, fill_description = choose_contract(chain, signal["decision"], atm, max_spread)
-entry_blockers = []
-if signal["decision"] == "WAIT": entry_blockers.append("Quant decision is WAIT")
-if signal["score"] < min_score: entry_blockers.append("Score below threshold")
-if open_trade: entry_blockers.append("An open paper position already exists for this index")
-if risk_locked: entry_blockers.append("Daily loss lock is active")
-if contract is None: entry_blockers.append(fill_description)
-if signal["warnings"]: entry_blockers.append("Data/market warnings must be reviewed")
-
-entry_plan = None
-if contract is not None and not open_trade and not risk_locked and signal["decision"] != "WAIT" and signal["score"] >= min_score and not signal["warnings"]:
-    try:
-        entry_plan = make_paper_trade(
-            index_key, cfg.option_exchange, contract, signal["decision"], signal["score"],
-            "; ".join(signal["reasons"]), virtual_capital, risk_pct, stop_pct, target_pct,
-            int(max_lots), fee_per_order, fill_description,
-        )
-    except Exception as exc:
-        entry_blockers.append(str(exc))
-
-with st.container(border=True):
-    st.subheader("Paper desk")
-    if entry_plan:
-        a, b, c, d = st.columns(4)
-        a.metric("Contract", entry_plan["symbol"])
-        b.metric("Entry assumption", f"₹{entry_plan['entry']:.2f}")
-        c.metric("Qty", f"{entry_plan['qty']} ({entry_plan['lots']} lot)")
-        d.metric("SL / Target", f"₹{entry_plan['sl']:.2f} / ₹{entry_plan['target']:.2f}")
-        st.caption(f"Fill model: {entry_plan['fill_mode']} | Stop-risk budget: ₹{(entry_plan['entry']-entry_plan['sl'])*entry_plan['qty']:,.0f} | No live order sent.")
-        if st.button("✅ Open PAPER trade now", type="primary"):
-            try:
-                new_id = store.open_trade(entry_plan)
-                entry_plan["id"] = new_id
-                st.success(f"Virtual position opened in ledger (ID {new_id}).")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Paper entry blocked: {exc}")
-        if auto_entry:
-            try:
-                new_id = store.open_trade(entry_plan)
-                st.success(f"Auto PAPER entry recorded (ID {new_id}).")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Auto paper entry blocked: {exc}")
-    else:
-        st.info("New paper position is not eligible on this snapshot.")
-        if entry_blockers:
-            st.write("Entry gates: " + " · ".join(dict.fromkeys(entry_blockers)))
-
-    open_trade = store.get_open_trade(index_key)
-    if open_trade:
-        st.markdown("**OPEN VIRTUAL POSITION**")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Contract", open_trade["symbol"])
-        m2.metric("Entry", f"₹{float(open_trade['entry']):.2f}")
-        m3.metric("Live mark", "—" if open_trade.get("current_ltp") is None else f"₹{float(open_trade['current_ltp']):.2f}")
-        m4.metric("Virtual P&L", f"₹{float(open_trade.get('current_pnl') or 0):+,.0f}")
-        m5.metric("Trail SL", f"₹{float(open_trade['trail_sl']):.2f}")
-        st.caption(f"Qty {open_trade['qty']} | Initial SL ₹{float(open_trade['sl']):.2f} | Target ₹{float(open_trade['target']):.2f} | Monitor: {monitor_status}")
-        if st.button("Close virtual position at current quote"):
-            quote = market_quote_row(data, open_trade["exchange_segment"], open_trade["token"])
-            exit_px = _float(quote.get("bid")) if quote else np.nan
-            if not np.isfinite(exit_px) or exit_px <= 0:
-                exit_px = _float(quote.get("ltp")) if quote else np.nan
-            if np.isfinite(exit_px) and exit_px > 0:
-                store.close_trade(int(open_trade["id"]), float(exit_px), "MANUAL")
-                st.success("Virtual position closed in ledger.")
-                st.rerun()
-            else:
-                st.error("Valid exit quote unavailable; position not marked closed.")
-    else:
-        st.caption("No open virtual position for this index.")
-
-# Detailed views
-tabs = st.tabs(["Option chain", "OI / Greeks / Exposure", "Indicators", "Trade history", "Diagnostics & Backtest notes"])
-with tabs[0]:
-    st.caption("Full selected expiry is shown when enabled. This is not every expiry in the market. Missing quote/depth values remain blank, never replaced with zero.")
-    columns = [c for c in ["symbol", "strike", "option_type", "ltp", "bid", "ask", "spread_pct", "openInterest", "oi_change_since_observation", "volume", "volume_change_since_observation", "iv", "delta", "gamma", "theta", "vega", "greeks_source", "lot_size", "quote_time", "quote_status"] if c in chain.columns]
-    st.dataframe(chain[columns], use_container_width=True, hide_index=True)
-with tabs[1]:
-    p1, p2, p3, p4 = st.columns(4)
-    p1.metric("Max pain (quoted strikes)", "—" if metrics["max_pain"] is None else f"{metrics['max_pain']:,.0f}")
-    p2.metric("ATM IV", "—" if not np.isfinite(metrics["atm_iv"]) else f"{metrics['atm_iv']:.2f}%")
-    p3.metric("Estimated GEX proxy", "—" if not np.isfinite(metrics["estimated_gex"]) else f"{metrics['estimated_gex']:,.0f}")
-    p4.metric("Greeks source", "Angel API + model" if "Angel One API" in set(chain.get("greeks_source", [])) else "Model estimate")
-    st.caption("GEX is an indicative model proxy using displayed OI, lot sizes and gamma; it is not exchange-published dealer positioning. Max pain is only across strikes included in this expiry view.")
-    if not metrics["strike_table"].empty:
-        st.dataframe(metrics["strike_table"], use_container_width=True, hide_index=True)
-with tabs[2]:
-    for interval, frame in candles.items():
-        st.markdown(f"**{interval.replace('_', ' ')}**")
-        if frame.empty:
-            st.warning("No candles returned.")
+    b1, b2 = st.columns(2)
+    if b1.button("🔌 Connect", type="primary", use_container_width=True):
+        if not all((cid, apikey, totp, mpin)):
+            st.error("Client ID, API Key, TOTP Secret aur MPIN zaroori hain.")
         else:
-            cols = [c for c in ["time", "open", "high", "low", "close", "volume", "ema9", "ema21", "ema50", "rsi", "adx", "macd_hist", "atr", "vwap", "supertrend", "supertrend_dir"] if c in frame]
-            st.dataframe(frame[cols].tail(12), use_container_width=True, hide_index=True)
-with tabs[3]:
-    history = store.history(300)
-    if history.empty:
-        st.info("No paper trades recorded yet.")
-    else:
-        st.dataframe(history, use_container_width=True, hide_index=True)
-        closed = history[history.status == "CLOSED"]
-        if not closed.empty:
-            wins = int((pd.to_numeric(closed.net_pnl, errors="coerce") > 0).sum())
-            gross_profit = pd.to_numeric(closed.loc[closed.net_pnl > 0, "net_pnl"], errors="coerce").sum()
-            gross_loss = abs(pd.to_numeric(closed.loc[closed.net_pnl < 0, "net_pnl"], errors="coerce").sum())
-            win_rate = wins / len(closed) * 100
-            profit_factor = gross_profit / gross_loss if gross_loss > 0 else np.nan
-            s1, s2, s3 = st.columns(3)
-            s1.metric("Closed trades", len(closed))
-            s2.metric("Win rate", f"{win_rate:.1f}%")
-            s3.metric("Profit factor", "N/A" if not np.isfinite(profit_factor) else f"{profit_factor:.2f}")
-        st.download_button("Download paper ledger CSV", history.to_csv(index=False).encode("utf-8"), "grk_paper_trades.csv", "text/csv")
-with tabs[4]:
-    st.write({
-        "mode": "PAPER ONLY", "connected": st.session_state.connected,
-        "database": "PostgreSQL" if store.engine.dialect.name == "postgresql" else "Local SQLite",
-        "chain_rows": len(chain), "expiry": expiry, "quote_batch_size": 50,
-        "option_greeks_api": "Angel One API when available for NSE; otherwise labelled Black-Scholes estimates",
-        "oi_change": "Observed local snapshots (requires at least 2 minutes between observations)",
-        "five_minute_candle_age_seconds": data_age,
-        "paper_monitor": monitor_status,
-    })
-    st.markdown("""
-**Backtest integrity:** this build does not report spot-derived option premiums as real historical option P&L. A genuine options backtest requires historical option-contract candles/ticks for the same strikes and expiries. Angel's public forum has stated expired option-contract history is not provided through its instrument master/history workflow; therefore no synthetic option backtest is presented here.
-
-**Always-on limitation:** the dashboard monitors positions when it is running and refreshing. If a free hosting service sleeps or the process is stopped, its in-app monitor cannot evaluate SL/target during that downtime. PostgreSQL can preserve the ledger, but database persistence alone does not keep a worker alive. `worker.py` is included for a separate always-on machine/VPS later.
-""")
-
-st.caption("Risk disclosure: indicators, Greeks, option OI and rule scores can be wrong, delayed or incomplete. Paper results do not prove live profitability. Verify fills, charges, expiry rules and lot sizes independently before any live use.")
+            try:
+                st.session_state.api = login_angel(cid, apikey, totp, mpin)
+                st.session_state.connected = True
+                st.session_state.last_error = ""
+                st.success("Connected!")
+            except Exception as exc:
+                st.session_state.connected = False
+                st.error(f"Login failed: {exc}")
+    if b2.button("Disconnect", use_container_width=True):
+        st.session_state.api = None
+        
