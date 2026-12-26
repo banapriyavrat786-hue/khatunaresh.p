@@ -31,7 +31,7 @@ except Exception:
     GENAI_OK = False
 
 IST = ZoneInfo("Asia/Kolkata")
-MASTER_URL = "[https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json](https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json)"
+MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 INDICES = {
     "NIFTY": {
