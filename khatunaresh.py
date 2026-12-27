@@ -1,6 +1,7 @@
 """
 GRK SNIPER V15 — FINAL AUTO-AI TRADING ENGINE (Single-File)
 - Angel One SmartAPI (2 paced calls/cycle, verified tokens & FULL schema)
+st.title("✅ APP WORKING")
 - Pure-Python Black-Scholes Greeks & signed GEX proxy (no scipy needed)
 - Autonomous Gemini AI Risk Officer (auto-runs on safe interval, default 5 min)
 - Auto-Execution Engine: Default AUTO-PAPER | Optional Guarded LIVE (placeOrder)
